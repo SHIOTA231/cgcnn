@@ -77,8 +77,8 @@ class CGConv_v5(nn.Module):
         super(CGConv_v5, self).__init__()
         self.D_v = D_v
         self.D_u = D_u
-        total_in_len = 2 * self.D_v + self.D_u
-        self.fc_f = nn.Linear(total_in_len, self.D_v)                           # Linear layers for Filter/Gate (W_f, b_f) and Core/Softplus (W_s, b_s)Gate path W_f, b_f
+        total_in_len = 2 * self.D_v + self.D_u                                  #25
+        self.fc_f = nn.Linear(total_in_len, self.D_v)                           #26 Linear layers for Filter/Gate (W_f, b_f) and Core/Softplus (W_s, b_s)Gate path W_f, b_f
         self.fc_s = nn.Linear(total_in_len, self.D_v)                           # Core path W_s, b_s
         self.sigmoid = nn.Sigmoid()                                             # Activation functions: Sigmoid (\sigma) and Softplus (g)
         self.softplus = nn.Softplus()
@@ -88,15 +88,15 @@ class CGConv_v5(nn.Module):
         i_idx, j_idx = edge_idx[0], edge_idx[1]
         v_i_fea = v_in_fea[i_idx]                                               # Shape: E_total x D_v
         v_j_fea = v_in_fea[j_idx]                                               # Shape: E_total x D_v
-        z = torch.cat([v_i_fea, v_j_fea, u_fea], dim=1)                         # Shape: E_total x (2D_v + D_u)
-        gate_out = self.sigmoid(self.fc_f(z))                                   # Shape: E_total x D_v
-        core_out = self.softplus(self.fc_s(z))                                  # Shape: E_total x D_v
-        message = gate_out * core_out                                           # Shape: E_total x D_v i,j要素ごとの掛け算
-        aggregated_msg = torch.zeros_like(v_in_fea)                             # 5. Aggregate messages via \sum_{j,k} to target nodes i
-        aggregated_msg.index_add_(0, i_idx, message)                            # Shape: N_total x D_v
-        atom_out_fea = v_in_fea + aggregated_msg                                # 6. Apply Residual Connection: v_i^{(t+1)} = v_i^{(t)} + aggregated_msg
+        z = torch.cat([v_i_fea, v_j_fea, u_fea], dim=1)                         #27 Shape: E_total x (2D_v + D_u)
         f_z = self.fc_f(z)                                                      # Gate の全結合出力 (Sigmoid直前)
         s_z = self.fc_s(z)                                                      # Core の全結合出力 (Softplus直前)
+        gate_out = self.sigmoid(f_z)                                            #28 Shape: E_total x D_v
+        core_out = self.softplus(s_z)                                           # Shape: E_total x D_v
+        message = gate_out * core_out                                           #29 Shape: E_total x D_v i,j要素ごとの掛け算
+        aggregated_msg = torch.zeros_like(v_in_fea)                             # 5. Aggregate messages via \sum_{j,k} to target nodes i
+        aggregated_msg.index_add_(0, i_idx, message)                            #30 Shape: N_total x D_v
+        atom_out_fea = v_in_fea + aggregated_msg                                # 6. Apply Residual Connection: v_i^{(t+1)} = v_i^{(t)} + aggregated_msg
         self.cache['z'] = z
         self.cache['f_z'] = f_z
         self.cache['s_z'] = s_z
@@ -160,8 +160,9 @@ class CGConvNet(nn.Module):
         self.classification = classification
         self.cache = {}                                                         # 順伝播の中間変数を保存するよう
         self.grads = {}                                                         # 手計算した勾配を保存するよう
-        self.embedding = nn.Linear(orig_D_v, D_v)
+        self.embedding = nn.Linear(orig_D_v, D_v)                               # 92次元の特徴量ベクトルをD_vに線形変換
         self.convs = nn.ModuleList()
+        #畳み込みのループ処理
         for _ in range(t_conv):                                                 #self.convsというリストにt_convだけオブジェクトが追加。
             if version == 'v4':
                 self.convs.append(CGConv_v4(D_v, D_u))
@@ -172,16 +173,17 @@ class CGConvNet(nn.Module):
         if self.L_hidden > 1:
             self.fcs = nn.ModuleList([nn.Linear(hidden_fea_len, hidden_fea_len) for _ in range(self.L_hidden - 1)])
         self.fc_out = nn.Linear(hidden_fea_len, out_dim)               # If classification=True, out_dim usually represents the number of classes (e.g., 2)
+        self.logsoftmax = nn.LogSoftmax(dim=1) if classification else None
         self.softplus = nn.Softplus()
        
         
     def forward(self, v_fea, u_fea, edge_idx, B_idx):
         """Forward pass for CGConvNet (逆伝播用の中間変数を cache に保存する)"""
         # Step 1: Embed raw atom features
-        v_fea_emb = self.embedding(v_fea)       #(N_total x D_v)全結合層に通して、モデル内部の隠れ層の次元数に変換するD_V
-        self.cache['v_fea_raw'] = (v_fea)  # 元の原子特徴量を保存 (N_total x orig_D_v)  )
-        x = self.embedding(v_fea)  # 埋め込み層の出力 (N_total x D_v)
-        conv_inputs = []  # 各Conv層への入力を保存するリスト
+        v_fea_emb = self.embedding(v_fea)                               #(N_total x D_v)全結合層に通して、モデル内部の隠れ層の次元数に変換するD_V
+        self.cache['v_fea_raw'] = (v_fea)                               # 元の原子特徴量を保存 (N_total x orig_D_v)  )
+        x = self.embedding(v_fea)                                       # 埋め込み層の出力 (N_total x D_v)
+        conv_inputs = []                                                # 各Conv層への入力を保存するリスト
         for conv in self.convs:
         # Conv層に入る前の原子特徴量を保存
             conv_inputs.append(x)
@@ -192,15 +194,17 @@ class CGConvNet(nn.Module):
         self.cache['B_idx'] = B_idx
         self.cache['conv_inputs'] = conv_inputs
         v_fea_conv = v_fea_emb
-        self.cache['conv_inputs'] = []  # 各Conv層への入力を保存するリスト
-        for conv in self.convs:         #各conv層の数の分だけ繰り返すcache['conv_inputs'][0] ➔ 1層目に入る直前の原子特徴量 (N_total, D_v) を保存
+        self.cache['conv_inputs'] = []                                          # 各Conv層への入力を保存するリスト
+        #畳み込みループ処理
+        for conv in self.convs:                                                 #各conv層の数の分だけ繰り返すcache['conv_inputs'][0] ➔ 1層目に入る直前の原子特徴量 (N_total, D_v) を保存。convはself.convsに入っている畳み込み層のオブジェクトを受け取るための変数
             self.cache['conv_inputs'].append(v_fea_conv)
-            v_fea_conv = conv(v_fea_conv, u_fea, edge_idx)      
-        self.cache['v_fea_conv_out'] = v_fea_conv   #for文後なので畳み込み後の原子特徴量 (N_total, D_v) を保存
-        v_c_fea_list = [torch.mean(v_fea_conv[idx], dim=0, keepdim=True) for idx in B_idx]       #idx番目の結晶の原子特徴量を平均化して結晶特徴量に変換する
-        v_c_fea = torch.cat(v_c_fea_list, dim=0)  # Shape: B x D_v
-        self.cache['v_c_fea_pooled'] = v_c_fea  # Pooling直後のベクトル
-        fc_in_z = self.conv_to_fc(v_c_fea)  # Softplusの直前の値(z)
+            v_fea_conv = conv(v_fea_conv, u_fea, edge_idx)                      #その層のforwardを実行する。帰ってきた特徴量でv_fea_convを更新      
+        self.cache['v_fea_conv_out'] = v_fea_conv                               #for文後なので畳み込み後の原子特徴量 (N_total, D_v) を保存
+        #プーリング
+        v_c_fea_list = [torch.mean(v_fea_conv[idx], dim=0, keepdim=True) for idx in B_idx]       #32 idx番目の結晶の原子特徴量を平均化して結晶特徴量に変換する
+        v_c_fea = torch.cat(v_c_fea_list, dim=0)                                # Shape: B x D_v
+        self.cache['v_c_fea_pooled'] = v_c_fea                                  #    Pooling直後のベクトル
+        fc_in_z = self.conv_to_fc(v_c_fea)                                      #33 Softplusの直前の値(z)
         self.cache['fc_in_z'] = fc_in_z
         v_c_fea_act = self.softplus(fc_in_z)
         self.cache['v_c_fea_act'] = v_c_fea_act
@@ -215,7 +219,9 @@ class CGConvNet(nn.Module):
                 v_c_fea_act = self.softplus(z)
         # 最終的な隠れ表現を保存（fc_out への入力）
         self.cache['last_hidden_act'] = v_c_fea_act
-        out = self.fc_out(v_c_fea_act)
+        out = self.fc_out(v_c_fea_act)                                  #34: 回帰は値、分類はクラスごとのlogit
+        if self.classification:
+            out = self.logsoftmax(out)                                  # NLLLossに渡す対数確率
         self.cache['out'] = out
 
         return out
@@ -231,14 +237,20 @@ class CGConvNet(nn.Module):
         conv_inputs = self.cache['conv_inputs']
         B_idx = self.cache['B_idx']
 
-        B = out.shape[0]  # 最終出力B×out_dimの[0]番目の次元がバッチサイズBと定義
+        B = out.shape[0]                                                    # 最終出力B×out_dimの[0]番目の次元がバッチサイズBと定義
+
+        # 分類では、NLLLossから受け取った対数確率への勾配を
+        # LogSoftmaxを通してfc_outのlogitへの勾配に変換する。
+        d_fc_out = d_out
+        if self.classification:
+            d_fc_out = d_out - out.exp() * d_out.sum(dim=1, keepdim=True)
 
         # 重み W_fc_out の勾配  δT×X
-        self.grads['fc_out.weight'] = torch.matmul(d_out.T, v_c_fea_act)    #out_dim×hidden_fea_len
+        self.grads['fc_out.weight'] = torch.matmul(d_fc_out.T, v_c_fea_act)    #out_dim×hidden_fea_len
         # バイアス b_fc_out の勾配
-        self.grads['fc_out.bias'] = torch.sum(d_out, dim=0)                 #B×out_dim
+        self.grads['fc_out.bias'] = torch.sum(d_fc_out, dim=0)               #out_dim
         # 前の層（Softplusの出力）に送る勾配: dL / d(v_c_fea_act)   δ×W^T
-        d_v_c_fea_act = torch.matmul(d_out, self.fc_out.weight)             #hidden_fea_len
+        d_v_c_fea_act = torch.matmul(d_fc_out, self.fc_out.weight)           #hidden_fea_len
 
         # 複数隠れ層がある場合 (L_hidden > 1)
         if self.L_hidden > 1:

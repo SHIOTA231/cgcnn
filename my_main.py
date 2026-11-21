@@ -12,57 +12,75 @@ from my_device import get_device
 
 
 def train_model():
-    # ---------------------------------------------------------
-    # 1. コマンドライン引数の設定（実行時に外から渡せるようにする）
-    # ---------------------------------------------------------
     parser = argparse.ArgumentParser(description='CGCNN Training')
-    parser.add_argument(
-        '--task',
-        default='regression',
-        choices=['regression', 'classification'],
-        help='タスクの種類',
-    )
-    parser.add_argument(
-        '--data_dir', default=None, help='データセットのパス'
-    )
-    parser.add_argument('--batch_size', type=int, default=2)
-    parser.add_argument('--epochs', type=int, default=20)
-    parser.add_argument('--lr', type=float, default=0.005)
-    parser.add_argument(
-        '--device', choices=['auto', 'cpu', 'cuda'], default='auto',
-        help='実行デバイス（autoはCUDAが使えればGPU、そうでなければCPU）',
-    )
-    parser.add_argument(
-        '--target_transform', choices=['auto', 'none', 'ln'], default='auto',
-        help='回帰ターゲットの変換。autoはbulk_modulusで自然対数を使用',
-    )
+    parser.add_argument('--task',default='regression',choices=['regression', 'classification'],help='タスクの種類',)
+    parser.add_argument('--data_dir', default=None, help='データセットのパス')
+    parser.add_argument('--batch-size', '--batch_size', dest='batch_size', type=int, default=2,
+                        help='ミニバッチ内の結晶数 (default: 2)')
+    parser.add_argument('--epochs', type=int, default=20,
+                        help='学習エポック数 (default: 20)')
+    parser.add_argument('--lr', type=float, default=0.005,
+                        help='手動SGDの学習率 (default: 0.005)')
+    parser.add_argument('--atom-feature-dim', '--D_v', dest='atom_feature_dim', type=int, default=64,
+                        help='CGConv層の原子特徴量次元 D_v (default: 64)')
+    parser.add_argument('--conv-layers', '--t_conv', dest='conv_layers', type=int, default=3,
+                        help='CGConv層の数 (default: 3)')
+    parser.add_argument('--hidden-dim', '--hidden_fea_len', dest='hidden_dim', type=int, default=128,
+                        help='結晶全体を処理する隠れ層の幅 (default: 128)')
+    parser.add_argument('--hidden-layers', '--L_hidden', dest='hidden_layers', type=int, default=1,
+                        help='全結合隠れ層の数 (default: 1)')
+    parser.add_argument('--version', choices=['v4', 'v5'], default='v5',
+                        help='CGConvの方式 (default: v5)')
+    parser.add_argument('--max-neighbors', '--max_num_nbr', dest='max_neighbors', type=int, default=12,
+                        help='各原子に使う最大近傍数 (default: 12)')
+    parser.add_argument('--radius', type=float, default=8.0,
+                        help='近傍探索のカットオフ距離 Å (default: 8.0)')
+    parser.add_argument('--gaussian-step', '--step', dest='gaussian_step', type=float, default=0.2,
+                        help='距離ガウス展開の刻み Å (default: 0.2)')
+    parser.add_argument('--grad-clip', type=float, default=1.0,
+                        help='手動勾配の要素ごとの上限値。0以下なら無効 (default: 1.0)')
+    parser.add_argument('--train-ratio', type=float, default=0.8,
+                        help='訓練データの割合 (default: 0.8)')
+    parser.add_argument('--val-ratio', type=float, default=0.1,
+                        help='検証データの割合。残りをテストに使用 (default: 0.1)')
+    parser.add_argument('--seed', type=int, default=42,
+                        help='データ分割と学習順の乱数seed (default: 42)')
+    parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto',help='実行デバイス（autoはCUDAが使えればGPU、そうでなければCPU）',)
+    parser.add_argument('--target_transform', choices=['auto', 'none', 'ln'], default='auto',help='回帰ターゲットの変換。autoはbulk_modulusで自然対数を使用',)
     args = parser.parse_args()
 
-    # ---------------------------------------------------------
-    # 2. タスク（回帰 or 分類）に応じた自動設定の切り替え
-    # ---------------------------------------------------------
+    if args.batch_size < 1 or args.epochs < 1:
+        parser.error('--batch-size と --epochs は1以上にしてください。')
+    if args.lr <= 0:
+        parser.error('--lr は0より大きい値にしてください。')
+    if min(args.atom_feature_dim, args.conv_layers, args.hidden_dim, args.hidden_layers,
+           args.max_neighbors) < 1:
+        parser.error('特徴量次元、層数、近傍数は1以上にしてください。')
+    if args.radius <= 0 or args.gaussian_step <= 0:
+        parser.error('--radius と --gaussian-step は0より大きい値にしてください。')
+    if args.train_ratio <= 0 or args.val_ratio <= 0 or args.train_ratio + args.val_ratio >= 1:
+        parser.error('--train-ratio と --val-ratio は正の値で、合計が1未満になるようにしてください。')
+
     if args.task == 'regression':
-        data_dir = (
-            args.data_dir if args.data_dir else 'data/sample-regression'
-)
+        data_dir = (args.data_dir if args.data_dir else 'data/sample-regression')
         out_dim = 1  # 予測値は1つの連続数値
         #criterion = nn.L1Loss()  # 損失関数: MAE
         criterion = nn.MSELoss()  # 損失関数: MSE
     else:  # classification
-        data_dir = (
-            args.data_dir if args.data_dir else 'data/sample-classification'
-        )
+        data_dir = (args.data_dir if args.data_dir else 'data/sample-classification')
         out_dim = 2  # 2クラス分類（例: 0 または 1）
-        criterion = nn.CrossEntropyLoss()  # 損失関数: クロスエントロピー
+        criterion = nn.NLLLoss()  # 損失関数: モデルが返す対数確率を使う負の対数尤度
 
     # 相対パスは、このスクリプトが置かれたフォルダ（srv〇〇）を基準にする
     if not os.path.isabs(data_dir):
         data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), data_dir)
-
+    #
     if args.task == 'regression':
         if args.target_transform == 'auto':
+            property_name = os.path.basename(os.path.normpath(data_dir))
             target_transform = (
-                'ln' if os.path.basename(os.path.normpath(data_dir)) == 'bulk_modulus'
+                'ln'
+                if property_name in ('bulk_modulus', 'shear_modulus')
                 else 'none'
             )
         else:
@@ -75,56 +93,68 @@ def train_model():
     epochs = args.epochs
     learning_rate = args.lr
 
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+
     # GPUが使える場合はGPU、なければCPUを使用
     device = get_device(args.device)
     print(
-        f"使用デバイス: {device} | タスク: {args.task} | データパス: {data_dir}"
+        f"device: {device} | task: {args.task} | data_path: {data_dir} | "
+        f"batch_size: {args.batch_size} | epochs: {args.epochs} | lr: {args.lr}"
     )
-
-    # ---------------------------------------------------------
-    # 3. データセットと DataLoader の準備
-    # ---------------------------------------------------------
-    full_dataset = CIFDataset(data_dir=data_dir)
+    #データセットの準備
+    full_dataset = CIFDataset(
+        data_dir=data_dir,
+        max_num_nbr=args.max_neighbors,
+        radius=args.radius,
+        step=args.gaussian_step,
+    )
     total_len = len(full_dataset)
 
     # ln(K_VRH) を使う場合、0以下には自然対数を定義できないため除外する。
     valid_indices = list(range(total_len))
-    if use_log_target:
+    if use_log_target:                                  #use_log_targetがTrueの場合、valid_indicesを更新して、full_dataset.id_prop_dataの2列目の値が正のものだけ(順番1~n)を残す。
         valid_indices = [
             i for i, row in enumerate(full_dataset.id_prop_data)
             if float(row[1]) > 0
         ]
         if not valid_indices:
             raise ValueError('自然対数変換できる正のターゲット値がありません。')
-    eligible_dataset = Subset(full_dataset, valid_indices)
-    effective_len = len(eligible_dataset)
+    eligible_dataset = Subset(full_dataset, valid_indices)                  #subseet(元のデータセット,使いたいインデックスのリスト)
+    effective_len = len(eligible_dataset)                                   #対数を取るときに有効なデータ数
 
     # データを 8:1:1（学習用:検証用:未使用テスト用）にランダム分割
-    train_size = int(0.8 * effective_len)
-    val_size = int(0.1 * effective_len)
+    train_size = int(args.train_ratio * effective_len)
+    val_size = int(args.val_ratio * effective_len)
     test_size = effective_len - train_size - val_size
+    if min(train_size, val_size, test_size) < 1:
+        raise ValueError(
+            '訓練・検証・テストの各データが1件以上になるよう、データ数または割合を調整してください。'
+        )
     train_dataset, val_dataset, _test_dataset = random_split(
-        eligible_dataset, [train_size, val_size, test_size],
-        generator=torch.Generator().manual_seed(42),  
+        eligible_dataset,
+        [train_size, val_size, test_size],
+        generator=torch.Generator().manual_seed(args.seed),
     )
 
+
     # 回帰ターゲットの平均・標準偏差は訓練データだけから計算する。
-    # 検証・テストデータの情報が学習に混ざるのを防ぐ。
     target_mean = None
     target_std = None
     if args.task == 'regression':
         train_targets = torch.tensor(
             [
-                float(full_dataset.id_prop_data[valid_indices[i]][1])
-                for i in train_dataset.indices
+                float(full_dataset.id_prop_data[valid_indices[i]][1])       #data_dir/id_prop.csvの2列目の値をfloatに変換してリスト化する。valid_indices[i]は、train_dataset.indicesのインデックスを使って、full_dataset.id_prop_dataの行番号を取得する。
+                for i in train_dataset.indices                              #分割した学習データ内のインデックスでループ処理。train_dataset.indicesは、eligible_datasetのインデックスを保持しているので、full_dataset.id_prop_dataの行番号を取得するために使う。
             ],
             dtype=torch.float32,
         )
         if use_log_target:
             train_targets = torch.log(train_targets)
-        target_mean = train_targets.mean().item()
-        target_std = train_targets.std().item()
-        if not torch.isfinite(torch.tensor(target_std)) or target_std == 0:
+        target_mean = train_targets.mean().item()                           #平均
+        target_std = train_targets.std().item()                             #標準偏差
+        if not torch.isfinite(torch.tensor(target_std)) or target_std == 0: #標準偏差が有限でないか、0の場合はエラーを出す。
             raise ValueError('訓練データのターゲット標準偏差が0または不正です。')
         print(
             f"ターゲット変換: "
@@ -133,48 +163,39 @@ def train_model():
             f"標準偏差={target_std:.6g}"
         )
 
-    train_loader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        collate_fn=collate_fn,
-    )
-    val_loader = DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        collate_fn=collate_fn,
-    )
-    test_loader = DataLoader(
-        _test_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        collate_fn=collate_fn,
-    )
+    train_loader = DataLoader(train_dataset,batch_size=batch_size,shuffle=True,collate_fn=collate_fn,)
+    val_loader = DataLoader(val_dataset,batch_size=batch_size,shuffle=False,collate_fn=collate_fn,)
+    test_loader = DataLoader(_test_dataset,batch_size=batch_size,shuffle=False,collate_fn=collate_fn,)
 
     print(
-        f"全データ数: {total_len} "
-        f"(使用可能: {effective_len}, 対数対象外: {total_len - effective_len}; "
-        f"学習用: {train_size}, 検証用: {val_size}, テスト用: {test_size})"
+        f"number of samples: {total_len} "
+        f"(available: {effective_len}, excluded: {total_len - effective_len}; "
+        f"training: {train_size}, validation: {val_size}, testing: {test_size})"
+    )
+    orig_D_v = len(next(iter(full_dataset.atom_features.values())))
+    D_u = len(full_dataset.gdf.r_ij)
+    print(
+        f"model: atom_feature_dim={args.atom_feature_dim} | conv_layers={args.conv_layers} | "
+        f"hidden_dim={args.hidden_dim} | hidden_layers={args.hidden_layers} | "
+        f"version={args.version} | max_neighbors={args.max_neighbors} | "
+        f"radius={args.radius} Å | gaussian_step={args.gaussian_step} Å | "
+        f"grad_clip={args.grad_clip} | split={args.train_ratio:.2f}/"
+        f"{args.val_ratio:.2f}/{1 - args.train_ratio - args.val_ratio:.2f} | seed={args.seed}"
     )
 
-    # ---------------------------------------------------------
-    # 4. モデル、オプティマイザの初期化
-    # ---------------------------------------------------------
+    #ループ初期化
     model = CGConvNet(
-        orig_D_v=92,  # atom_init.json の次元数
-        D_u=41,  # ガウス展開後の距離次元数
-        D_v=64,  # 隠れ層の原子特徴量次元
-        t_conv=3,  # CGConv層の数
-        hidden_fea_len=128,  # MLPの隠れ層次元
+        orig_D_v=orig_D_v,
+        D_u=D_u,
+        D_v=args.atom_feature_dim,
+        t_conv=args.conv_layers,
+        hidden_fea_len=args.hidden_dim,
+        L_hidden=args.hidden_layers,
         out_dim=out_dim,  # 引数に応じて 1 または 2 に変化
-        version='v5',
+        classification=(args.task == 'classification'),
+        version=args.version,
     ).to(device)
-
-    
-    # ---------------------------------------------------------
-    # 5. 学習ループ (Training & Validation Loop)
-    # ---------------------------------------------------------
+    #学習ループ
     best_val_loss = float('inf')
 
     for epoch in range(1, epochs + 1):  #エポックループ 
@@ -182,13 +203,7 @@ def train_model():
         model.train()
         train_loss = 0.0
 
-        for (                           #バッチループ
-            atom_fea,
-            u_fea,
-            edge_idx,
-            crystal_atom_idx,
-            target,
-        ) in train_loader:              #to(device)でGPUに転送する
+        for (atom_fea,u_fea,edge_idx,crystal_atom_idx,target,) in train_loader:              #to(device)でGPUに転送する。crystal_atom_idxはリストの中にテンソルが入っているので、リスト内包表記で各テンソルをGPUに転送する。
             atom_fea = atom_fea.to(device)
             u_fea = u_fea.to(device)
             edge_idx = edge_idx.to(device)
@@ -197,15 +212,20 @@ def train_model():
             # 分類問題の場合は target を LongTensor(整数型) に変換し、形状を (B,) に調整
             if args.task == 'classification':
                 target = target.to(device).squeeze(1).long()
-            else:
+            else:                                           
                 target_raw = target.to(device)
                 target = torch.log(target_raw) if use_log_target else target_raw
-                target = (target - target_mean) / target_std
+                target = (target - target_mean) / target_std                            #standardization
 
             out = model(atom_fea, u_fea, edge_idx, crystal_atom_idx)    
             loss = criterion(out, target)
             B = out.shape[0]
-            d_out = 2.0 * (out.detach() - target) / B
+            if args.task == 'classification':
+                # NLLLoss(mean) の log-probability 出力に対する勾配
+                d_out = torch.zeros_like(out)
+                d_out[torch.arange(B, device=device), target] = -1.0 / B
+            else:
+                d_out = 2.0 * (out.detach() - target) / B
 
             # 手動逆伝播を実行して勾配辞書を取得
             manual_grads = model.manual_backward(d_out)
@@ -214,8 +234,13 @@ def train_model():
             with torch.no_grad():
                 for name, param in model.named_parameters():
                     if name in manual_grads:
-                        # 勾配爆発を防ぐため、勾配の値を [-1.0, 1.0] の範囲に制限する
-                        grad_clipped = torch.clamp(manual_grads[name], -1.0, 1.0)
+                        # 指定された上限値で勾配の各要素を制限する（0以下なら制限しない）
+                        if args.grad_clip > 0:
+                            grad_clipped = torch.clamp(
+                                manual_grads[name], -args.grad_clip, args.grad_clip
+                            )
+                        else:
+                            grad_clipped = manual_grads[name]
                         param.data -= learning_rate * grad_clipped
 
             # 勾配辞書のクリア
@@ -230,20 +255,14 @@ def train_model():
         val_mae = 0.0
 
         with torch.no_grad():           #評価用なので勾配の更新はしない。no_grad()でこのブロックの中では勾配計算や保存を行わないでください
-            for (
-                atom_fea,
-                u_fea,
-                edge_idx,
-                crystal_atom_idx,
-                target,
-            ) in val_loader:
+            for (atom_fea,u_fea,edge_idx,crystal_atom_idx,target,) in val_loader:
                 atom_fea = atom_fea.to(device)
                 u_fea = u_fea.to(device)
                 edge_idx = edge_idx.to(device)
                 crystal_atom_idx = [idx.to(device) for idx in crystal_atom_idx]
 
                 if args.task == 'classification':
-                    target = target.to(device).squeeze(1).long()        #分類の教師データは0,1でCrossEntropyに渡すので、整数型のlongに変換する必要がある。squeeze(1)で形状を(B,1)→(B,)に変換する。
+                    target = target.to(device).squeeze(1).long()        #分類の教師データは0,1の整数型。形状を(B,1)から(B,)にする。
                 else:
                     target = target.to(device)
                     target_raw = target
@@ -280,21 +299,9 @@ def train_model():
         save_path = os.path.join(data_dir, 'my_best_model.pth')
         if val_loss < best_val_loss:
             best_val_loss = val_loss
-            torch.save(
-                {
-                    'state_dict': model.state_dict(),
-                    'target_mean': target_mean,
-                    'target_std': target_std,
-                    'target_transform': target_transform,
-                    'task': args.task,
-                    'property_name': os.path.basename(os.path.normpath(data_dir)),
-                },
-                save_path,
-            )
+            torch.save({'state_dict': model.state_dict(),'target_mean': target_mean,'target_std': target_std,'target_transform': target_transform,'task': args.task,'property_name': os.path.basename(os.path.normpath(data_dir)),},save_path,)
 
-    print(
-        "\n学習が完了しました！ベストモデルを my_best_model.pth に保存しました。"
-    )
+    print("\n学習が完了しました！ベストモデルを my_best_model.pth に保存しました。")
 
     # --- テストフェーズ：検証損失が最小だったモデルで未使用データを評価 ---
     save_path = os.path.join(data_dir, 'my_best_model.pth')
