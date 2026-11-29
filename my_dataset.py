@@ -31,18 +31,18 @@ class CIFDataset(Dataset):
         data_path = Path(data_dir).expanduser()
         if not data_path.is_absolute():
             data_path = project_dir / data_path
-        self.data_dir = str(data_path)   #結晶構造CIFと教師データ格納フォルダ
-        self.max_num_nbr = max_num_nbr  #最大近傍原子数
-        self.radius = radius            #カットオフ半径
+        self.data_dir = str(data_path)                                                          #結晶構造CIFと教師データ格納フォルダ
+        self.max_num_nbr = max_num_nbr                                                          #最大近傍原子数
+        self.radius = radius                                                                    #カットオフ半径
         # data/regression/formation_energy_per_atom の2つ上の階層の cifs フォルダを参照
         self.cif_dir = str(project_dir / 'data' / 'cifs')
         # 1. atom_init.json の読み込み
         atom_init_path = project_dir / 'data' / 'atom_init.json'
         assert os.path.exists(atom_init_path), f"{atom_init_path} が存在しません"
         with open(atom_init_path) as f:
-            atom_init = json.load(f)        #json形式の辞書を読み込むためのおまじない
+            atom_init = json.load(f)                                                            #json形式の辞書を読み込むためのおまじない
         # 原子番号(int) -> 92次元Tensor
-        self.atom_features = {int(k): torch.Tensor(v) for k, v in atom_init.items()}    #kは原子番号を表す文字列"1"。それを数字に変換する。その原子番号の特徴量ベクトルをtorch.Tensorに変換して辞書に格納する。
+        self.atom_features = {int(k): torch.Tensor(v) for k, v in atom_init.items()}            #kは原子番号を表す文字列"1"。それを数字に変換する。その原子番号の特徴量ベクトルをtorch.Tensorに変換して辞書に格納する。
         # 2. id_prop.csv の読み込み (ID と ターゲット物性値)
         id_prop_path = os.path.join(self.data_dir, 'id_prop.csv')
         assert os.path.exists(id_prop_path), f"{id_prop_path} が存在しません"
@@ -53,29 +53,31 @@ class CIFDataset(Dataset):
         self.gdf = GaussianDistance(dmin=dmin, dmax=self.radius, step=step)         
 
     def __len__(self):
-        return len(self.id_prop_data)       #何個のリストがあるかを返す。つまり、何個の結晶構造があるかを返す。
+        return len(self.id_prop_data)                                               #何個のリストがあるかを返す。つまり、何個の結晶構造があるかを返す。
 
     def __getitem__(self, idx):
         cif_id, target = self.id_prop_data[idx]
         # CIFファイルの読み込み (pymatgen)siteの情報(x,y,z)を取得
         cif_path = os.path.join(self.cif_dir, f"{cif_id}.cif")
-        crystal = Structure.from_file(cif_path)             #pymatgenのStructureクラスを使って、CIFファイルから結晶構造を読み込む。crystalは結晶構造の情報が入ったオブジェクト。
+        crystal = Structure.from_file(cif_path)                                     #pymatgenのStructureクラスを使って、CIFファイルから結晶構造を読み込む。crystalは結晶構造の情報が入ったオブジェクト。
         # 1. 原子特徴量 (v_fea) の構築
         atom_fea = torch.vstack([self.atom_features[site.specie.Z] for site in crystal]) # Shape: (N, 92),Zは原子番号を表す。よって結晶内Nこの原子を取得し、N×92のテンソルを作成する。
         # 2. 近傍原子の検索 (8.0 Å以内)
-        all_nbrs = crystal.get_all_neighbors(self.radius, include_index=True)
-        all_nbrs_sorted = []    #最初は空っぽ
-        for nbrs in all_nbrs:
+
+        #edge_idxの作成
+        all_nbrs = crystal.get_all_neighbors(self.radius, include_index=True)               #pymatgenで定義されたget_all_neighbors。self.radius 以内の近傍を探し距離順に並べて(include_index=true)、最大max_num_nbr個絞る。
+        all_nbrs_sorted = []                                                            #最初は空っぽ。all_nbrs[i]は原子iの近傍データを集めたリスト
+        for nbrs in all_nbrs:                                                           #その中のnbr[近傍原子の情報、距離、近傍原子の番号、周期画像の情報]に相当する一件を
             # 距離が近い順にソートし、最大近傍数 max_num_nbr (12個) に制限
-            nbrs = sorted(nbrs, key=lambda x: x[1])     #x[0]は周りの原子の情報が丸ごと入ったデータ、x[1]は距離、x[2]はsiteのindex。x[1]の距離を基準にソートする。
-            all_nbrs_sorted.append(nbrs[:self.max_num_nbr])     #からのリストに、新しくリストを作成し、その原子の近傍原子の情報を入れる。最大12個まで。それを繰り返し、すべての原子の近傍原子情報を入れる。
+            nbrs = sorted(nbrs, key=lambda x: x[1])                                         #x[0]は周りの原子の情報が丸ごと入ったデータ、x[1]は距離、x[2]はsiteのindex。x[1]の距離を基準にソートする。
+            all_nbrs_sorted.append(nbrs[:self.max_num_nbr])                                 #からのリストに、新しくリストを作成し、その原子の近傍原子の情報を入れる。最大12個まで。それを繰り返し、すべての原子の近傍原子情報を入れる。
         # 近傍原子のall_nbrs_sortedから、my_cgcnn.pyへ直接入力できるedge_idxとu_feaのテンソルを作る処理
         nbr_i_idx, nbr_j_idx, distances = [], [], []
-        for i, nbrs in enumerate(all_nbrs_sorted):  #iを選ぶループ
-            for nbr in nbrs:                        #nbrsの中の近傍原子を選ぶループ
-                nbr_i_idx.append(i)          # 受け手原子(i)
-                nbr_j_idx.append(nbr[2])     # 送り手原子(j)nbr[2]
-                distances.append(nbr[1])     # 距離 r_ijnbr[1]
+        for i, nbrs in enumerate(all_nbrs_sorted):                              #iを選ぶループ
+            for nbr in nbrs:                                                    #nbrsの中の近傍原子を選ぶル ープ
+                nbr_i_idx.append(i)                                             # 受け手原子(i) nbr_i_idx=[0,0,1]のようにリストを作成
+                nbr_j_idx.append(nbr[2])                                        # 送り手原子(j)nbr[2]にある　3, 2, 0をnbr_j_idxリストに格納nbr_j_idx=[3, 2, 0]
+                distances.append(nbr[1])                                        # 距離 r_ijnbr[1]　2.1, 2.4, 1.8をdistancesリストに格納
 
         nbr_i_idx = torch.LongTensor(nbr_i_idx)     #LongTensorに変換することで、整数のテンソルに変換する。
         nbr_j_idx = torch.LongTensor(nbr_j_idx)
@@ -218,29 +220,3 @@ def collate_cif_fn(dataset_list):
         cif_ids,
     )
 
-
-# ---------------------------------------------------------
-# 動作確認テスト
-# ---------------------------------------------------------
-if __name__ == "__main__":
-    #データのパスを指定
-    data_path = 'data/regression/band_gap'  # 例: 'data/regression/band_gap' または 'data/classification/metal'
-    
-    if os.path.exists(data_path):
-        dataset = CIFDataset(data_dir=data_path)
-        loader = DataLoader(dataset, batch_size=2, shuffle=True, collate_fn=collate_fn)
-
-        print(f"データセット件数: {len(dataset)} 件")
-
-        for atom_fea, u_fea, edge_idx, crystal_atom_idx, target in loader:
-            print("\n--- DataLoaderの出力テンソルShape確認 ---")
-            print(f"全原子特徴量 atom_fea : {atom_fea.shape}")  # (N_total, 92)
-            print(f"全エッジ特徴量 u_fea    : {u_fea.shape}")     # (E_total, 41)
-            print(f"エッジリスト edge_idx  : {edge_idx.shape}")  # (2, E_total)
-            print(f"結晶数 B_idx 個数      : {len(crystal_atom_idx)}") # 2
-            print(f"正解ターゲット target  : {target.shape}")   # (2, 1)
-            print("---------------------------------------")
-            print("Dataset / DataLoader の実装成功！")
-            break
-    else:
-        print(f"パス {data_path} が見つかりません。")

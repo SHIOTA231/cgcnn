@@ -1,20 +1,20 @@
 import argparse
+import csv
 import os
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Subset, random_split
-
-# 先ほど作成した自作モジュールから読み込む
+# 自作モジュールから読み込む
 from my_cgcnn import CGConvNet
 from my_dataset import CIFDataset, collate_fn
 from my_device import get_device
-
-
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning)
 
 def train_model():
     parser = argparse.ArgumentParser(description='CGCNN Training')
     parser.add_argument('--task',default='regression',choices=['regression', 'classification'],help='タスクの種類',)
-    parser.add_argument('--data_dir', default=None, help='データセットのパス')
+    parser.add_argument('--data-dir', default=None, help='データセットのパス')
     parser.add_argument('--batch-size', '--batch_size', dest='batch_size', type=int, default=2,
                         help='ミニバッチ内の結晶数 (default: 2)')
     parser.add_argument('--epochs', type=int, default=20,
@@ -23,15 +23,15 @@ def train_model():
                         help='手動SGDの学習率 (default: 0.005)')
     parser.add_argument('--atom-feature-dim', '--D_v', dest='atom_feature_dim', type=int, default=64,
                         help='CGConv層の原子特徴量次元 D_v (default: 64)')
-    parser.add_argument('--conv-layers', '--t_conv', dest='conv_layers', type=int, default=3,
+    parser.add_argument('--conv-layers', '--t-conv', dest='conv_layers', type=int, default=3,
                         help='CGConv層の数 (default: 3)')
-    parser.add_argument('--hidden-dim', '--hidden_fea_len', dest='hidden_dim', type=int, default=128,
+    parser.add_argument('--hidden-dim', '--hidden-fea-len', dest='hidden_dim', type=int, default=128,
                         help='結晶全体を処理する隠れ層の幅 (default: 128)')
-    parser.add_argument('--hidden-layers', '--L_hidden', dest='hidden_layers', type=int, default=1,
+    parser.add_argument('--hidden-layers', '--L-hidden', dest='hidden_layers', type=int, default=1,
                         help='全結合隠れ層の数 (default: 1)')
     parser.add_argument('--version', choices=['v4', 'v5'], default='v5',
                         help='CGConvの方式 (default: v5)')
-    parser.add_argument('--max-neighbors', '--max_num_nbr', dest='max_neighbors', type=int, default=12,
+    parser.add_argument('--max-neighbors', '--max-num-nbr', dest='max_neighbors', type=int, default=12,
                         help='各原子に使う最大近傍数 (default: 12)')
     parser.add_argument('--radius', type=float, default=8.0,
                         help='近傍探索のカットオフ距離 Å (default: 8.0)')
@@ -46,7 +46,7 @@ def train_model():
     parser.add_argument('--seed', type=int, default=42,
                         help='データ分割と学習順の乱数seed (default: 42)')
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto',help='実行デバイス（autoはCUDAが使えればGPU、そうでなければCPU）',)
-    parser.add_argument('--target_transform', choices=['auto', 'none', 'ln'], default='auto',help='回帰ターゲットの変換。autoはbulk_modulusで自然対数を使用',)
+    parser.add_argument('--target-transform', choices=['auto', 'none', 'ln'], default='auto',help='回帰ターゲットの変換。autoはbulk_modulusで自然対数を使用',)
     args = parser.parse_args()
 
     if args.batch_size < 1 or args.epochs < 1:
@@ -103,7 +103,7 @@ def train_model():
         f"device: {device} | task: {args.task} | data_path: {data_dir} | "
         f"batch_size: {args.batch_size} | epochs: {args.epochs} | lr: {args.lr}"
     )
-    #データセットの準備
+    #データセットの準備 (atom_fea, u_fea, edge_idx), torch.Tensor([float(target)])が帰ってくる。
     full_dataset = CIFDataset(
         data_dir=data_dir,
         max_num_nbr=args.max_neighbors,
@@ -198,6 +198,15 @@ def train_model():
     #学習ループ
     best_val_loss = float('inf')
 
+    # ミニバッチごとの損失を、gnuplotで扱いやすい連番CSVに記録する。
+    history_dir = os.path.join(data_dir, 'history')
+    os.makedirs(history_dir, exist_ok=True)
+    loss_history_path = os.path.join(history_dir, 'loss_history.csv')
+    history_point = 0
+    with open(loss_history_path, 'w', newline='', encoding='utf-8') as history_file:
+        history_writer = csv.writer(history_file)
+        history_writer.writerow(['point', 'loss'])
+
     for epoch in range(1, epochs + 1):  #エポックループ 
         # --- 学習フェーズ ---
         model.train()
@@ -246,6 +255,9 @@ def train_model():
             # 勾配辞書のクリア
             model.grads.clear()
             train_loss += loss.item() * len(target)             #1サンプルの平均誤差×サンプル数で、バッチ内の全誤差を計算する。len(target)はバッチ内のサンプル数Bを表す。
+            history_point += 1
+            with open(loss_history_path, 'a', newline='', encoding='utf-8') as history_file:
+                csv.writer(history_file).writerow([history_point, loss.item()])
 
         train_loss /= train_size
 
@@ -272,10 +284,13 @@ def train_model():
                 out = model(atom_fea, u_fea, edge_idx, crystal_atom_idx)
                 loss = criterion(out, target)
                 val_loss += loss.item() * len(target)
+                history_point += 1
+                with open(loss_history_path, 'a', newline='', encoding='utf-8') as history_file:
+                    csv.writer(history_file).writerow([history_point, loss.item()])
                 if args.task == 'regression':
                     pred_transformed = out * target_std + target_mean
                     pred_raw = (
-                        torch.exp(pred_transformed)
+                        torch.exp(pred_transformed)                                 #ここで対数化
                         if use_log_target else pred_transformed
                     )
                     val_mae += torch.sum(torch.abs(pred_raw - target_raw)).item()
@@ -305,7 +320,7 @@ def train_model():
 
     # --- テストフェーズ：検証損失が最小だったモデルで未使用データを評価 ---
     save_path = os.path.join(data_dir, 'my_best_model.pth')
-    checkpoint = torch.load(save_path, map_location=device)
+    checkpoint = torch.load(save_path, map_location=device)                         #checkpointは保存された情報
     model.load_state_dict(checkpoint['state_dict'])
     target_mean = checkpoint['target_mean']
     target_std = checkpoint['target_std']
@@ -315,6 +330,13 @@ def train_model():
     test_loss = 0.0
     test_mae = 0.0
     test_correct = 0
+    prediction_csv_path = os.path.join(history_dir, 'test_predictions.csv')
+    prediction_file = None
+    prediction_writer = None
+    if args.task == 'regression':
+        prediction_file = open(prediction_csv_path, 'w', newline='', encoding='utf-8')
+        prediction_writer = csv.writer(prediction_file)
+        prediction_writer.writerow(['actual', 'predicted'])
 
     with torch.no_grad():
         for (
@@ -340,6 +362,9 @@ def train_model():
             out = model(atom_fea, u_fea, edge_idx, crystal_atom_idx)
             loss = criterion(out, target)
             test_loss += loss.item() * len(target)
+            history_point += 1
+            with open(loss_history_path, 'a', newline='', encoding='utf-8') as history_file:
+                csv.writer(history_file).writerow([history_point, loss.item()])
 
             if args.task == 'regression':
                 pred_transformed = out * target_std + target_mean
@@ -348,12 +373,20 @@ def train_model():
                     if use_log_target else pred_transformed
                 )
                 test_mae += torch.sum(torch.abs(pred_raw - target_raw)).item()
+                prediction_writer.writerows(
+                    zip(target_raw.detach().cpu().reshape(-1).tolist(),
+                        pred_raw.detach().cpu().reshape(-1).tolist())
+                )
             else:
                 test_correct += (out.argmax(dim=1) == target).sum().item()          #outが(B,2)の形状で、argmax(dim=1)で各サンプルで大きい方が予測クラスを取得する。targetは(B,)の形状で、各サンプルの正解クラスを保持している。比較結果はTrue/Falseのテンソルになるので、sum()で正解数をカウントする。
+
+    if prediction_file is not None:
+        prediction_file.close()
 
     test_loss /= test_size
     if args.task == 'regression':
         test_mae /= test_size
+        print(f"テスト予測CSV: {prediction_csv_path}")
         print(
             f"Test Loss (標準化MSE): {test_loss:.4f} | "
             f"Test MAE (元の単位): {test_mae:.4f}"
