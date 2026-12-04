@@ -47,6 +47,8 @@ def train_model():
                         help='データ分割と学習順の乱数seed (default: 42)')
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto',help='実行デバイス（autoはCUDAが使えればGPU、そうでなければCPU）',)
     parser.add_argument('--target-transform', choices=['auto', 'none', 'ln'], default='auto',help='回帰ターゲットの変換。autoはbulk_modulusで自然対数を使用',)
+    parser.add_argument('--no-graph-cache', action='store_true',
+                        help='CIFから作ったグラフのディスクキャッシュを無効にする')
     args = parser.parse_args()
 
     if args.batch_size < 1 or args.epochs < 1:
@@ -109,6 +111,7 @@ def train_model():
         max_num_nbr=args.max_neighbors,
         radius=args.radius,
         step=args.gaussian_step,
+        cache_graphs=not args.no_graph_cache,
     )
     total_len = len(full_dataset)
 
@@ -198,14 +201,15 @@ def train_model():
     #学習ループ
     best_val_loss = float('inf')
 
-    # ミニバッチごとの損失を、gnuplotで扱いやすい連番CSVに記録する。
+    # エポックごとの学習・検証損失を記録する。
     history_dir = os.path.join(data_dir, 'history')
     os.makedirs(history_dir, exist_ok=True)
-    loss_history_path = os.path.join(history_dir, 'loss_history.csv')
-    history_point = 0
-    with open(loss_history_path, 'w', newline='', encoding='utf-8') as history_file:
-        history_writer = csv.writer(history_file)
-        history_writer.writerow(['point', 'loss'])
+    epoch_history_path = os.path.join(history_dir, 'epoch_history.csv')
+    epoch_history_columns = ['epoch', 'train_loss', 'val_loss']
+    if args.task == 'regression':
+        epoch_history_columns.append('val_mae')
+    with open(epoch_history_path, 'w', newline='', encoding='utf-8') as history_file:
+        csv.writer(history_file).writerow(epoch_history_columns)
 
     for epoch in range(1, epochs + 1):  #エポックループ 
         # --- 学習フェーズ ---
@@ -255,9 +259,6 @@ def train_model():
             # 勾配辞書のクリア
             model.grads.clear()
             train_loss += loss.item() * len(target)             #1サンプルの平均誤差×サンプル数で、バッチ内の全誤差を計算する。len(target)はバッチ内のサンプル数Bを表す。
-            history_point += 1
-            with open(loss_history_path, 'a', newline='', encoding='utf-8') as history_file:
-                csv.writer(history_file).writerow([history_point, loss.item()])
 
         train_loss /= train_size
 
@@ -284,9 +285,6 @@ def train_model():
                 out = model(atom_fea, u_fea, edge_idx, crystal_atom_idx)
                 loss = criterion(out, target)
                 val_loss += loss.item() * len(target)
-                history_point += 1
-                with open(loss_history_path, 'a', newline='', encoding='utf-8') as history_file:
-                    csv.writer(history_file).writerow([history_point, loss.item()])
                 if args.task == 'regression':
                     pred_transformed = out * target_std + target_mean
                     pred_raw = (
@@ -298,6 +296,12 @@ def train_model():
         val_loss /= val_size
         if args.task == 'regression':
             val_mae /= val_size
+
+        epoch_row = [epoch, train_loss, val_loss]
+        if args.task == 'regression':
+            epoch_row.append(val_mae)
+        with open(epoch_history_path, 'a', newline='', encoding='utf-8') as history_file:
+            csv.writer(history_file).writerow(epoch_row)
 
         if args.task == 'regression':
             print(
@@ -327,6 +331,38 @@ def train_model():
     target_transform = checkpoint.get('target_transform', 'none')
     use_log_target = target_transform == 'ln'
     model.eval()
+    # 検証損失が最小だったチェックポイントで、検証データの予測と正解を保存する。
+    val_prediction_path = os.path.join(history_dir, 'val_predictions.csv')
+    with open(val_prediction_path, 'w', newline='', encoding='utf-8') as val_file:
+        val_writer = csv.writer(val_file)
+        val_writer.writerow(['actual', 'predicted', 'material_id'])
+        with torch.no_grad():
+            for batch_number, (atom_fea, u_fea, edge_idx, crystal_atom_idx, target) in enumerate(val_loader):
+                atom_fea = atom_fea.to(device)
+                u_fea = u_fea.to(device)
+                edge_idx = edge_idx.to(device)
+                crystal_atom_idx = [idx.to(device) for idx in crystal_atom_idx]
+                if args.task == 'classification':
+                    actual_values = target.squeeze(1).long()
+                    predicted_values = model(atom_fea, u_fea, edge_idx, crystal_atom_idx).argmax(dim=1)
+                    actual_values = actual_values.cpu().tolist()
+                    predicted_values = predicted_values.cpu().tolist()
+                else:
+                    actual_values = target.reshape(-1).tolist()
+                    target = target.to(device)
+                    out = model(atom_fea, u_fea, edge_idx, crystal_atom_idx)
+                    predicted = out * target_std + target_mean
+                    if use_log_target:
+                        predicted = torch.exp(predicted)
+                    predicted_values = predicted.detach().cpu().reshape(-1).tolist()
+                batch_start = batch_number * batch_size
+                batch_ids = [
+                    full_dataset.id_prop_data[valid_indices[i]][0]
+                    for i in val_dataset.indices[batch_start:batch_start + len(actual_values)]
+                ]
+                val_writer.writerows(zip(actual_values, predicted_values, batch_ids))
+    print(f"検証予測CSV: {val_prediction_path}")
+
     test_loss = 0.0
     test_mae = 0.0
     test_correct = 0
@@ -362,9 +398,6 @@ def train_model():
             out = model(atom_fea, u_fea, edge_idx, crystal_atom_idx)
             loss = criterion(out, target)
             test_loss += loss.item() * len(target)
-            history_point += 1
-            with open(loss_history_path, 'a', newline='', encoding='utf-8') as history_file:
-                csv.writer(history_file).writerow([history_point, loss.item()])
 
             if args.task == 'regression':
                 pred_transformed = out * target_std + target_mean

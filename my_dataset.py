@@ -1,6 +1,8 @@
 import os
 import csv
 import json
+import hashlib
+import tempfile
 from pathlib import Path
 import torch
 import numpy as np
@@ -26,7 +28,8 @@ class CIFDataset(Dataset):
     """
     CIFファイル群と id_prop.csv からグラフ構造データを動的に生成するDataset
     """
-    def __init__(self, data_dir, max_num_nbr=12, radius=8.0, dmin=0, step=0.2):
+    def __init__(self, data_dir, max_num_nbr=12, radius=8.0, dmin=0, step=0.2,
+                 cache_graphs=True):
         project_dir = Path(__file__).resolve().parent
         data_path = Path(data_dir).expanduser()
         if not data_path.is_absolute():
@@ -51,14 +54,52 @@ class CIFDataset(Dataset):
             self.id_prop_data = [row for row in reader]
         # 3. ガウス展開器の準備
         self.gdf = GaussianDistance(dmin=dmin, dmax=self.radius, step=step)         
+        self.cache_graphs = cache_graphs
+        self.cache_dir = Path(self.data_dir) / '.graph_cache'
+        if cache_graphs:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.atom_init_path = atom_init_path
+        self.dmin = dmin
+        self.step = step
 
     def __len__(self):
         return len(self.id_prop_data)                                               #何個のリストがあるかを返す。つまり、何個の結晶構造があるかを返す。
 
     def __getitem__(self, idx):
         cif_id, target = self.id_prop_data[idx]
+        graph = self._get_graph(cif_id)
+        return graph, torch.tensor([float(target)], dtype=torch.float32)
+
+    def _get_graph(self, cif_id):
+        cif_path = Path(self.cif_dir) / f'{cif_id}.cif'
+        if not self.cache_graphs:
+            return self._build_graph(str(cif_path))
+        # 内容が変わればキーを変える。共有ストレージ上でも同じグラフを再利用できる。
+        source = (str(cif_path.resolve()), cif_path.stat().st_size,
+                  cif_path.stat().st_mtime_ns, self.atom_init_path.stat().st_size,
+                  self.atom_init_path.stat().st_mtime_ns, self.max_num_nbr,
+                  self.radius, self.dmin, self.step, 1)
+        key = hashlib.sha256(repr(source).encode('utf-8')).hexdigest()
+        cache_path = self.cache_dir / f'{key}.pt'
+        if cache_path.is_file():
+            try:
+                return torch.load(cache_path, map_location='cpu', weights_only=True)
+            except (OSError, RuntimeError, ValueError):
+                pass  # 不完全なキャッシュはCIFから作り直す
+        graph = self._build_graph(str(cif_path))
+        # 複数ワーカーが同じ結晶を処理しても途中までのファイルを読ませない。
+        fd, temp_path = tempfile.mkstemp(dir=self.cache_dir, suffix='.pt')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                torch.save(graph, f)
+            os.replace(temp_path, cache_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
+        return graph
+
+    def _build_graph(self, cif_path):
         # CIFファイルの読み込み (pymatgen)siteの情報(x,y,z)を取得
-        cif_path = os.path.join(self.cif_dir, f"{cif_id}.cif")
         crystal = Structure.from_file(cif_path)                                     #pymatgenのStructureクラスを使って、CIFファイルから結晶構造を読み込む。crystalは結晶構造の情報が入ったオブジェクト。
         # 1. 原子特徴量 (v_fea) の構築
         atom_fea = torch.vstack([self.atom_features[site.specie.Z] for site in crystal]) # Shape: (N, 92),Zは原子番号を表す。よって結晶内Nこの原子を取得し、N×92のテンソルを作成する。
@@ -85,8 +126,7 @@ class CIFDataset(Dataset):
         # 3. 距離のガウス展開 (u_fea)
         distances = np.array(distances) # Shape: (E,)、二原子間の実際の距離をただ順番に並べた１次元配列（例: [1.5, 2.1, 1.5, 2.1, ...]
         u_fea = torch.Tensor(self.gdf.expand(distances)) # Shape: (E, 41)、expand関数で距離をガウス展開して、E個の近傍原子間の距離を41次元のベクトルに変換する。*self.gdf.は引数ではない
-        target = torch.Tensor([float(target)])  #Shape:(1,)、教師データの物性値をfloatに変換して、1次元テンソルにする。
-        return (atom_fea, u_fea, edge_idx), torch.Tensor([float(target)])
+        return atom_fea, u_fea, edge_idx
 
 
 class CIFStructureDataset(Dataset):
